@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 from config_server import ServerConfig as Config
-from ..state import console
 from .. import logger # Server module logger
 if TYPE_CHECKING:
     from ..app import CapsWriterServer
@@ -34,7 +33,8 @@ class TrayManager:
         enable_min_to_tray(
             'CapsWriter Server',
             icon_path,
-            exit_callback=self._request_exit
+            exit_callback=self._request_exit,
+            restart_callback=self.app.restart,
         )
         logger.info("托盘图标已启用")
 
@@ -48,9 +48,6 @@ class TrayManager:
         if not Config.enable_tray:
             return
             
-        try:
-            from core.ui.tray import stop_tray
-            stop_tray()
-            logger.info("TrayManager: 托盘图标已卸载")
-        except Exception as e:
-            logger.debug(f"TrayManager: 卸载托盘时发生错误: {e}")
+        from core.ui.tray import stop_tray
+        stop_tray(wait=True)
+        logger.info("TrayManager: 托盘图标已卸载")

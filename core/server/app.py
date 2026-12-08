@@ -9,6 +9,11 @@ CapsWriter Offline 服务端主程序门面类 (Facade)
 
 import os
 import asyncio
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from config_server import ServerConfig as Config, __version__
 from .state import ServerState, console
@@ -17,6 +22,33 @@ from .worker.process_manager import ProcessManager
 from .connection.server_manager import SocketManager
 from .ui.tray_manager import TrayManager
 from . import logger
+
+
+@contextmanager
+def _server_instance(base_dir):
+    """Windows 下同一安装目录与端口只允许一个服务主进程。"""
+    if os.name != 'nt':
+        yield True
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    identity = f'{os.path.normcase(str(base_dir.resolve()))}:{int(Config.port)}'
+    name = 'Local\\CapsWriterOffline.Server.' + sha256(identity.encode()).hexdigest()
+    handle = kernel32.CreateMutexW(None, False, name)
+    error = ctypes.get_last_error()
+    if not handle:
+        raise ctypes.WinError(error)
+    try:
+        yield error != 183  # ERROR_ALREADY_EXISTS
+    finally:
+        kernel32.CloseHandle(handle)
+
 
 class CapsWriterServer:
     """
@@ -43,6 +75,9 @@ class CapsWriterServer:
 
         self.version = __version__
         self.is_alive = False
+        self.stop_requested = threading.Event()
+        self._request_lock = threading.RLock()
+        self._restart_requested = False
 
 
     def _print_banner(self):
@@ -55,56 +90,78 @@ class CapsWriterServer:
         console.print(f'绑定的服务地址：[cyan underline]{Config.addr}:{Config.port}[/]', end='\n\n')
 
     def stop(self):
-        """
-        清理服务端资源
-        """
-        # 防连续触发
-        if not self.is_alive: return
-        self.is_alive = False 
+        """请求主线程停止服务。"""
+        self._request_stop(restart=False)
 
-        logger.info("=" * 50)
-        logger.info("开始清理服务端资源...")
+    def restart(self):
+        """请求主线程完成清理后启动新服务。"""
+        self._request_stop(restart=True)
 
+    def _request_stop(self, *, restart):
+        with self._request_lock:
+            if not self.is_alive or self.stop_requested.is_set():
+                return
+            self._restart_requested = restart
+            self.stop_requested.set()
+            if self.loop.is_running():
+                self.loop.call_soon_threadsafe(self._stop_network)
+
+    def _stop_network(self):
+        self.socket_manager.stop()
         self.state.queue_out.put(None)
 
-        # 1. 关闭 WebSocket 服务（立即释放端口）
-        self.socket_manager.stop()
-
-        # 2. 终止识别子进程
-        self.process_manager.stop()
-
-        # 3. 停止托盘图标
-        self.tray_manager.stop()
-
-        # 4. 最后停止协程（需在其他资源释放之后）
-        self.loop.stop()
-
+    def _cleanup(self):
+        with self._request_lock:
+            self.is_alive = False
+        logger.info("开始清理服务端资源...")
+        try:
+            self.process_manager.stop()
+        finally:
+            try:
+                self.tray_manager.stop()
+            finally:
+                # 识别进程已停止，丢弃重启时尚未送出的队列数据。
+                for pending in (self.state.queue_in, self.state.queue_out):
+                    pending.cancel_join_thread()
+                    pending.close()
+                self.loop.close()
         logger.info("服务端资源清理完成")
-        console.print('[green4]再见！')
 
+    def _launch_replacement(self):
+        frozen = getattr(sys, 'frozen', False)
+        command = [sys.executable, *sys.argv[1:]] if frozen else [sys.executable, *sys.argv]
+        env = {**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'} if frozen else None
+        flags = subprocess.CREATE_NEW_CONSOLE if os.name == 'nt' else 0
+        process = subprocess.Popen(command, cwd=self.base_dir, env=env, creationflags=flags)
+        logger.info(f"已启动新服务端 (PID: {process.pid})")
 
     def start(self):
-        """
-        同步启动服务端 (主入口)
-        
-        注册信号处理、拉起子进程并进入网络服务监听循环。
-        """
-        # 防连续触发
-        if self.is_alive: return
-        self.is_alive = True
+        """同步管理服务端的启动、监听、清理和重启。"""
+        if self.is_alive:
+            return
 
-        # 注册退出信号处理
-        register_signal(self.stop)
-
-        # 托盘图标
-        self.tray_manager.start()
-        self._print_banner()
-
-        # 拉起识别子进程
-        self.process_manager.start()
-        
-        # 开启网络服务监听 (接管当前线程直至退出)
         try:
-            self.loop.run_until_complete(self.socket_manager.start()) 
-        except RuntimeError:
-            pass
+            with _server_instance(self.base_dir) as acquired:
+                if not acquired:
+                    logger.warning("已有服务端实例，跳过重复启动 (端口: %s)", Config.port)
+                    self._cleanup()
+                    return
+
+                self.is_alive = True
+                try:
+                    register_signal(self.stop)
+                    if not self.socket_manager.check_port():
+                        raise SystemExit(1)
+                    self.tray_manager.start()
+                    self._print_banner()
+                    self.process_manager.start()
+                    if not self.stop_requested.is_set():
+                        self.loop.run_until_complete(self.socket_manager.start())
+                finally:
+                    self._cleanup()
+
+            if self._restart_requested:
+                self._launch_replacement()
+        except Exception:
+            logger.exception("服务端运行失败")
+            raise SystemExit(1)

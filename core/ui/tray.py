@@ -209,13 +209,16 @@ def _create_icon(icon_path: Optional[str] = None):
 class _TraySystem:
     """托盘系统内部类"""
     
-    def __init__(self, name: Optional[str] = None, icon_path: Optional[str] = None, more_options: list = None):
+    def __init__(self, name: Optional[str] = None, icon_path: Optional[str] = None,
+                 more_options: list = None, restart_callback=None):
         # 延迟导入 pystray
         import pystray
         from pystray import MenuItem as item
         
         self.hwnd = _get_console_hwnd()
         self.should_exit = False
+        self.restart_callback = restart_callback
+        self._ready = threading.Event()
         self.title = name if name else (os.path.basename(sys.argv[0]) or "Console App")
 
         # 禁用关闭按钮
@@ -264,8 +267,11 @@ class _TraySystem:
             time.sleep(0.2)
 
     def on_restart(self, icon, item) -> None:
-        """托盘重启处理：启动新进程后退出当前进程"""
+        """把重启请求交给程序，或使用默认的重启流程。"""
         logger.info("托盘重启: 用户点击重启菜单，准备重启程序")
+        if self.restart_callback is not None:
+            self.restart_callback()
+            return
         try:
             if getattr(sys, 'frozen', False):
                 cmd = sys.argv
@@ -311,7 +317,10 @@ class _TraySystem:
 
 
 
-        # 5. 停止托盘图标
+        # 服务端主线程会在关闭连接后停止图标。
+        if self.restart_callback is not None:
+            return
+
         try:
             logger.debug("正在停止托盘图标线程...")
             self.icon.stop()
@@ -321,9 +330,8 @@ class _TraySystem:
 
     def start(self) -> None:
         """启动托盘系统"""
-        # 托盘图标线程
-        t_tray = threading.Thread(target=self.icon.run, daemon=False)
-        t_tray.start()
+        self._tray_thread = threading.Thread(target=self._run_icon, daemon=self.restart_callback is not None)
+        self._tray_thread.start()
 
         # 状态监控线程
         t_monitor = threading.Thread(target=self.monitor_loop, daemon=True)
@@ -332,8 +340,31 @@ class _TraySystem:
         # 启动时隐藏窗口
         self.toggle_window()
 
+    def _run_icon(self):
+        def setup(icon):
+            try:
+                icon.visible = True
+            finally:
+                self._ready.set()
 
-def enable_min_to_tray(name: Optional[str] = None, icon_path: Optional[str] = None, exit_callback=None, more_options: list = None) -> None:
+        try:
+            self.icon.run(setup=setup)
+        finally:
+            self._ready.set()
+
+    def stop(self, *, wait=False):
+        self.should_exit = True
+        if wait and not self._ready.wait(timeout=5):
+            raise RuntimeError("托盘图标初始化超时")
+        self.icon.stop()
+        if wait:
+            self._tray_thread.join(timeout=5)
+            if self._tray_thread.is_alive():
+                raise RuntimeError("托盘图标未退出")
+
+
+def enable_min_to_tray(name: Optional[str] = None, icon_path: Optional[str] = None,
+                       exit_callback=None, more_options: list = None, *, restart_callback=None) -> None:
     """
     启用最小化到托盘功能
 
@@ -345,6 +376,7 @@ def enable_min_to_tray(name: Optional[str] = None, icon_path: Optional[str] = No
         icon_path: 图标文件路径，默认动态生成
         exit_callback: 退出回调函数，当用户点击托盘退出菜单时调用
         more_options: 额外菜单项列表，格式为 [(名称, 回调函数), ...]
+        restart_callback: 重启回调函数，由主程序负责停止并重新启动
     """
     global _tray_instance
 
@@ -373,20 +405,22 @@ def enable_min_to_tray(name: Optional[str] = None, icon_path: Optional[str] = No
         if not _get_console_hwnd():
             return  # 没有控制台窗口
 
-        _tray_instance = _TraySystem(name, icon_path, more_options)
+        _tray_instance = _TraySystem(name, icon_path, more_options, restart_callback)
         _tray_instance.start()
 
 
 
-def stop_tray() -> None:
+def stop_tray(*, wait=False) -> None:
     """停止托盘图标"""
     global _tray_instance
-    if _tray_instance and _tray_instance.icon:
+    if _tray_instance is not None:
         try:
-            _tray_instance.icon.stop()
+            _tray_instance.stop(wait=wait)
         except Exception:
-            pass
-    _tray_instance = None
+            if wait:
+                raise
+        finally:
+            _tray_instance = None
 
 
 if __name__ == "__main__":
