@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 import sys
-import os
 import queue
 from multiprocessing import Process, Manager
 from typing import TYPE_CHECKING
@@ -26,6 +25,7 @@ class ProcessManager:
     """
     def __init__(self, app: CapsWriterServer):
         self._process = None
+        self._manager = None
         self.app = app
         self.is_alive = False
 
@@ -46,7 +46,8 @@ class ProcessManager:
         # 2. 初始化共享资源
         # 使用 Manager 管理共享列表，用于追踪活动连接
         state = self.app.state
-        state.sockets_id = Manager().list()
+        self._manager = Manager()
+        state.sockets_id = self._manager.list()
         
         # 获取标准输入文件描述符，用于 Windows 下的信号传递补丁
         stdin_fn = sys.stdin.fileno()
@@ -75,24 +76,21 @@ class ProcessManager:
         """轮询队列直到收到模型加载成功 (True) 或发生错误"""
         logger.info("正在等待子进程加载模型...")
         
-        while self.is_alive:
+        while not self.app.stop_requested.is_set():
             try:
                 # 阻塞最多 100ms
                 status = self.app.state.queue_out.get(timeout=0.1)
                 if status is True:
-                    # 收到 True 说明模型加载成功
-                    break
+                    logger.info("模型加载完成，ASR 服务就绪")
+                    console.rule('[green3]开始服务')
+                    console.line()
+                    return
             except (queue.Empty, OSError):
                 if self._process and not self._process.is_alive():
                     self._handle_unexpected_exit()
                     return
                 continue
             
-        if not self.is_alive: return
-        logger.info("模型加载完成，ASR 服务就绪")
-        console.rule('[green3]开始服务')
-        console.line()
-
     def _handle_unexpected_exit(self):
         """处理子进程加载模型时的意外退出"""
         exit_code = self._process.exitcode
@@ -106,19 +104,25 @@ class ProcessManager:
     def stop(self):
         """停止子进程"""
 
-        # 防连续触发
-        if not self.is_alive: return
         self.is_alive = False
-
-        if self._process and self._process.is_alive():
-            logger.info(f"正在终止识别子进程 (PID: {self._process.pid})...")
-            # 发送 None 任务通知优雅退出 (作为兜底)
-
-            self.app.state.queue_in.put(None)
-            
-            # 如果 2 秒内没退，则强制 kill
-            self._process.join(timeout=2)
-            if self._process.is_alive():
-                logger.debug("子进程未响应优雅退出，执行强制终止")
-                self._process.terminate()
-            
+        process = self._process
+        try:
+            if process is not None and process.pid is not None:
+                if process.is_alive():
+                    logger.info(f"正在终止识别子进程 (PID: {process.pid})...")
+                    self.app.state.queue_in.put(None)
+                    process.join(timeout=2)
+                    if process.is_alive():
+                        logger.debug("子进程未响应优雅退出，执行强制终止")
+                        process.terminate()
+                        process.join(timeout=2)
+                    if process.is_alive():
+                        raise RuntimeError(f"识别子进程未退出 (PID: {process.pid})")
+                process.close()
+        finally:
+            self._process = None
+            self.app.state.recognize_process = None
+            if self._manager is not None:
+                self._manager.shutdown()
+                self._manager = None
+                self.app.state.sockets_id = None
