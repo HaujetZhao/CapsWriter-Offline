@@ -77,6 +77,17 @@ def try_reduce_time(tokens, original):
     """规约时间：十二点三十分五秒 -> 12:30:05"""
     dot_indices = [idx for idx, t in enumerate(tokens) if t.type == 'DOT']
     min_indices = [idx for idx, t in enumerate(tokens) if t.type == 'MINUTE_SUF']
+    # 「三点二十」类表达（无「分」后缀）：小数部分若含位值汉字（十/百/千），
+    # 不可能是小数（小数位只能是逐个数字），按时间处理。见 issue #492。
+    if len(dot_indices) == 1 and len(min_indices) == 0:
+        dot_idx = dot_indices[0]
+        tail = tokens[dot_idx + 1:]
+        if tail and any(t.type in ('TEN', 'HUNDRED', 'THOUSAND') for t in tail) \
+                and _all_numeric(tokens[:dot_idx]) and _all_numeric(tail):
+            hour_vals = parse_tokens(tokens[:dot_idx])
+            min_vals = parse_tokens(tail)
+            if hour_vals and len(hour_vals) == 1 and min_vals and len(min_vals) == 1:
+                return f"{str(hour_vals[0]).zfill(2)}:{str(min_vals[0]).zfill(2)}"
     if len(dot_indices) != 1 or len(min_indices) != 1:
         return None
 
